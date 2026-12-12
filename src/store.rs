@@ -129,6 +129,8 @@ impl<E: EmbeddingEngine> HistoryStore<E> {
              ) STRICT;
              CREATE INDEX IF NOT EXISTS clips_recency_idx
                  ON clips (pinned DESC, last_used_at DESC, id);
+             CREATE INDEX IF NOT EXISTS clips_display_order_idx
+                 ON clips (pinned DESC, created_at DESC, id);
              CREATE INDEX IF NOT EXISTS clips_content_hash_idx
                  ON clips (content_sha256, last_used_at DESC);
              CREATE TABLE IF NOT EXISTS clip_embeddings (
@@ -179,24 +181,8 @@ impl<E: EmbeddingEngine> HistoryStore<E> {
 
     pub fn insert(&mut self, input: &ClipInput) -> Result<StoredClip> {
         validate_input(input)?;
-        let id = Uuid::new_v4();
         let now = Utc::now();
-        let title = input.title();
-        let search_text = input.search_text();
-        let (text, html, image, files) = match input {
-            ClipInput::Text { text, html } => {
-                (Some(text.as_str()), html.as_deref(), None, "[]".to_owned())
-            }
-            ClipInput::ImagePng { bytes } => (None, None, Some(bytes.as_slice()), "[]".to_owned()),
-            ClipInput::Files { uris } => (None, None, None, serde_json::to_string(uris)?),
-        };
         let content_hash = content_hash(input);
-        let vector = match input {
-            ClipInput::Text { text, .. } if !text.trim().is_empty() => {
-                Some(self.embedding.embed(text))
-            }
-            _ => None,
-        };
         let history_limit = self.history_limit()?;
         let transaction = self.connection.transaction()?;
 
@@ -217,6 +203,23 @@ impl<E: EmbeddingEngine> HistoryStore<E> {
             return Ok(clip);
         }
 
+        // Only new captures need title/search materialization and embedding work.
+        let id = Uuid::new_v4();
+        let title = input.title();
+        let search_text = input.search_text();
+        let (text, html, image, files) = match input {
+            ClipInput::Text { text, html } => {
+                (Some(text.as_str()), html.as_deref(), None, "[]".to_owned())
+            }
+            ClipInput::ImagePng { bytes } => (None, None, Some(bytes.as_slice()), "[]".to_owned()),
+            ClipInput::Files { uris } => (None, None, None, serde_json::to_string(uris)?),
+        };
+        let vector = match input {
+            ClipInput::Text { text, .. } if !text.trim().is_empty() => {
+                Some(self.embedding.embed(text))
+            }
+            _ => None,
+        };
         transaction.execute(
             "INSERT INTO clips (
                  id, kind, title, text_content, html_content, image_png,
@@ -258,12 +261,13 @@ impl<E: EmbeddingEngine> HistoryStore<E> {
         Ok(clip)
     }
 
-    /// Bounded metadata-only history for window startup.
+    /// Bounded metadata-only display order. Recopies update last-used metadata
+    /// without moving rows. The separate full-history API retains recency order.
     /// Callers needing payloads must fetch them separately.
     pub fn list_previews(&self, limit: usize) -> Result<Vec<HistoryPreview>> {
         let mut statement = self.connection.prepare(
             "SELECT id, kind, title FROM clips
-             ORDER BY pinned DESC, last_used_at DESC, id
+             ORDER BY pinned DESC, created_at DESC, id
              LIMIT ?1",
         )?;
         let rows = statement.query_map([i64::try_from(limit.min(MAX_PREVIEW_ROWS))?], |row| {
@@ -586,6 +590,62 @@ mod tests {
         assert_eq!(first.kind, "text");
         assert_eq!(first.title, "preview item 104");
         assert_eq!(store.count()?, 105);
+        Ok(())
+    }
+
+    #[test]
+    fn recopy_preserves_display_order_and_does_not_reembed() -> Result<()> {
+        struct CountingEmbedding(std::cell::Cell<usize>);
+
+        impl EmbeddingEngine for CountingEmbedding {
+            fn model_id(&self) -> &'static str {
+                crate::HashEmbedding.model_id()
+            }
+
+            fn dimensions(&self) -> usize {
+                crate::HashEmbedding.dimensions()
+            }
+
+            fn embed(&self, text: &str) -> Vec<f32> {
+                self.0.set(self.0.get() + 1);
+                crate::HashEmbedding.embed(text)
+            }
+        }
+
+        register_sqlite_vec();
+        let mut store = HistoryStore::open_connection(
+            Connection::open_in_memory()?,
+            None,
+            CountingEmbedding(std::cell::Cell::new(0)),
+        )?;
+        let old_input = ClipInput::Text {
+            text: "older clip".to_owned(),
+            html: None,
+        };
+        let old = store.insert(&old_input)?;
+        let recent = store.insert(&ClipInput::Text {
+            text: "newer clip".to_owned(),
+            html: None,
+        })?;
+        // Fixed timestamps remove timing and clock-resolution assumptions.
+        for (id, timestamp) in [
+            (old.id, "2000-01-01T00:00:00+00:00"),
+            (recent.id, "2000-01-02T00:00:00+00:00"),
+        ] {
+            store.connection.execute(
+                "UPDATE clips SET created_at = ?1, last_used_at = ?1 WHERE id = ?2",
+                params![timestamp, id.to_string()],
+            )?;
+        }
+        let before = store.list_previews(10)?;
+        assert_eq!(before[0].id, recent.id.to_string());
+        assert_eq!(before[1].id, old.id.to_string());
+        assert_eq!(store.insert(&old_input)?.id, old.id);
+        assert_eq!(store.list_previews(10)?, before);
+        assert_eq!(store.list(10)?[0].id, old.id);
+        assert_eq!(store.embedding.0.get(), 2);
+        assert_eq!(store.count()?, 2);
+        assert_eq!(store.embedding_count()?, 2);
         Ok(())
     }
 
