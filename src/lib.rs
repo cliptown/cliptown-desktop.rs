@@ -10,3 +10,5 @@ pub mod store;
 pub use embedding::{EmbeddingEngine, HashEmbedding};
 pub use model::{ClipInput, ClipKind, StoredClip};
 pub use store::{HistoryStore, SearchHit};
+
+pub mod quick_paste;
