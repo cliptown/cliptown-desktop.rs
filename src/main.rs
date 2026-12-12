@@ -146,7 +146,7 @@ fn nearby_scan(seconds: u64) -> Result<()> {
 #[cfg(feature = "desktop-ui")]
 fn run_window(database: PathBuf) -> Result<()> {
     let store = HistoryStore::open(&database)?;
-    let clips = store.list(100)?;
+    let clips = store.list_previews(100)?;
     let summary: SharedString = format!(
         "{} saved • unpinned limit {} • local SQLite FTS + vectors",
         clips.len(),
@@ -155,7 +155,7 @@ fn run_window(database: PathBuf) -> Result<()> {
     .into();
     let rows = clips
         .into_iter()
-        .map(|clip| format!("{}  ·  {}", clip.kind.as_str(), clip.title).into())
+        .map(|clip| format!("{}  ·  {}", clip.kind, clip.title).into())
         .collect::<Vec<_>>();
 
     Application::new().run(move |cx: &mut App| {
