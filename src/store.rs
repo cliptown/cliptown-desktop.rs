@@ -17,12 +17,21 @@ const MIN_HISTORY_LIMIT: usize = 1;
 const MAX_HISTORY_LIMIT: usize = 100_000;
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PREVIEW_ROWS: usize = 100;
 
 static REGISTER_SQLITE_VEC: Once = Once::new();
 
 pub struct HistoryStore<E = crate::HashEmbedding> {
     connection: Connection,
     embedding: E,
+}
+
+/// Lightweight row projection; never materializes clipboard payloads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryPreview {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -82,6 +91,7 @@ impl<E: EmbeddingEngine> HistoryStore<E> {
             "PRAGMA foreign_keys = ON;
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
+             PRAGMA cache_size = -16384;
              PRAGMA trusted_schema = OFF;",
         )?;
         let mut store = Self {
@@ -119,6 +129,8 @@ impl<E: EmbeddingEngine> HistoryStore<E> {
              ) STRICT;
              CREATE INDEX IF NOT EXISTS clips_recency_idx
                  ON clips (pinned DESC, last_used_at DESC, id);
+             CREATE INDEX IF NOT EXISTS clips_content_hash_idx
+                 ON clips (content_sha256, last_used_at DESC);
              CREATE TABLE IF NOT EXISTS clip_embeddings (
                  clip_id TEXT PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
                  model_id TEXT NOT NULL,
@@ -244,6 +256,25 @@ impl<E: EmbeddingEngine> HistoryStore<E> {
         let clip = load_one(&transaction, &id.to_string())?;
         transaction.commit()?;
         Ok(clip)
+    }
+
+    /// Bounded metadata-only history for window startup.
+    /// Callers needing payloads must fetch them separately.
+    pub fn list_previews(&self, limit: usize) -> Result<Vec<HistoryPreview>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, kind, title FROM clips
+             ORDER BY pinned DESC, last_used_at DESC, id
+             LIMIT ?1",
+        )?;
+        let rows = statement.query_map([i64::try_from(limit.min(MAX_PREVIEW_ROWS))?], |row| {
+            Ok(HistoryPreview {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                title: row.get(2)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
     }
 
     pub fn list(&self, limit: usize) -> Result<Vec<StoredClip>> {
@@ -537,6 +568,24 @@ mod tests {
         assert_eq!(store.text_search("skyline", 10)?.len(), 1);
         assert_eq!(store.text_search("contract", 10)?.len(), 1);
         assert_eq!(store.vector_search("skyline deployment", 10)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn preview_projection_is_bounded_and_omits_payloads() -> Result<()> {
+        let mut store = HistoryStore::open_in_memory()?;
+        for index in 0..105 {
+            store.insert(&ClipInput::Text {
+                text: format!("preview item {index}"),
+                html: None,
+            })?;
+        }
+        assert!(store.list_previews(0)?.is_empty());
+        assert_eq!(store.list_previews(usize::MAX)?.len(), 100);
+        let first = &store.list_previews(1)?[0];
+        assert_eq!(first.kind, "text");
+        assert_eq!(first.title, "preview item 104");
+        assert_eq!(store.count()?, 105);
         Ok(())
     }
 
