@@ -26,6 +26,8 @@ static REGISTER_SQLITE_VEC: Once = Once::new();
 pub struct HistoryStore<E = crate::HashEmbedding> {
     connection: Connection,
     embedding: E,
+    // Drop the history connection before releasing the directory guard.
+    _lifetime_lock: Option<Connection>,
 }
 
 /// Lightweight row projection; never materializes clipboard payloads.
@@ -44,13 +46,17 @@ pub struct SearchHit {
 
 impl HistoryStore<crate::HashEmbedding> {
     pub fn open(path: &Path) -> Result<Self> {
-        let key = read_or_create_database_key(path)?;
-        Self::open_with_key_and_embedding(path, &key, crate::HashEmbedding)
+        Self::open_with_embedding(path, crate::HashEmbedding)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         register_sqlite_vec();
-        Self::open_connection(Connection::open_in_memory()?, None, crate::HashEmbedding)
+        Self::open_connection(
+            Connection::open_in_memory()?,
+            None,
+            crate::HashEmbedding,
+            None,
+        )
     }
 
     pub fn open_with_key(path: &Path, key: &[u8; 32]) -> Result<Self> {
@@ -60,24 +66,23 @@ impl HistoryStore<crate::HashEmbedding> {
 
 impl<E: EmbeddingEngine> HistoryStore<E> {
     pub fn open_with_embedding(path: &Path, embedding: E) -> Result<Self> {
+        let guard = acquire_storage_lock(path)?;
         let key = read_or_create_database_key(path)?;
-        Self::open_with_key_and_embedding(path, &key, embedding)
+        register_sqlite_vec();
+        Self::open_connection(Connection::open(path)?, Some(&key), embedding, Some(guard))
     }
 
     pub fn open_with_key_and_embedding(path: &Path, key: &[u8; 32], embedding: E) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("create application data directory {}", parent.display())
-            })?;
-        }
+        let guard = acquire_storage_lock(path)?;
         register_sqlite_vec();
-        Self::open_connection(Connection::open(path)?, Some(key), embedding)
+        Self::open_connection(Connection::open(path)?, Some(key), embedding, Some(guard))
     }
 
     fn open_connection(
         connection: Connection,
         key: Option<&[u8; 32]>,
         embedding: E,
+        lifetime_lock: Option<Connection>,
     ) -> Result<Self> {
         if let Some(key) = key {
             let key_hex = hex::encode(key);
@@ -99,6 +104,7 @@ impl<E: EmbeddingEngine> HistoryStore<E> {
         let mut store = Self {
             connection,
             embedding,
+            _lifetime_lock: lifetime_lock,
         };
         store.migrate()?;
         Ok(store)
@@ -411,6 +417,34 @@ fn register_sqlite_vec() {
     });
 }
 
+// Shared candidate protocol with Flutter and cliptown-storage. A distinct
+// canonical directory is a distinct lock domain; no database schema parity
+// or protection against older clients is implied.
+fn acquire_storage_lock(path: &Path) -> Result<Connection> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let sentinel = parent
+        .canonicalize()?
+        .join(".cliptown-storage-lock-v1.sqlite3");
+    match std::fs::symlink_metadata(&sentinel) {
+        Ok(metadata) if !metadata.is_file() => bail!("invalid storage lifetime lock file"),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let connection = Connection::open(sentinel)?;
+    connection.busy_timeout(std::time::Duration::ZERO)?;
+    let mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if mode != "delete" {
+        bail!("storage lifetime lock requires delete journal mode");
+    }
+    connection.execute_batch("BEGIN EXCLUSIVE")?;
+    Ok(connection)
+}
+
 fn validate_history_limit(limit: usize) -> Result<()> {
     if !(MIN_HISTORY_LIMIT..=MAX_HISTORY_LIMIT).contains(&limit) {
         bail!("history limit must be between {MIN_HISTORY_LIMIT} and {MAX_HISTORY_LIMIT}");
@@ -690,6 +724,19 @@ mod tests {
             html: None,
         })?;
         assert_eq!(store.count()?, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn history_directory_excludes_second_owner_and_releases_on_drop() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("history.db");
+        let key = [0x37_u8; 32];
+        let first = HistoryStore::open_with_key(&path, &key)?;
+        assert!(HistoryStore::open_with_key(&path, &key).is_err());
+        assert!(HistoryStore::open_with_key(&directory.path().join("other.db"), &key).is_err());
+        drop(first);
+        assert!(HistoryStore::open_with_key(&path, &key).is_ok());
         Ok(())
     }
 
