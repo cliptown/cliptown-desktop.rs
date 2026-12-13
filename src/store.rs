@@ -2,7 +2,9 @@ use std::{path::Path, sync::Once};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, Transaction, params, types::Type};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::Type,
+};
 use sha2::{Digest, Sha256};
 use sqlite_vec::sqlite3_vec_init;
 use uuid::Uuid;
@@ -174,7 +176,7 @@ impl<E: EmbeddingEngine> HistoryStore<E> {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [limit.to_string()],
         )?;
-        prune(&transaction, limit)?;
+        // Lowering a limit must not destroy existing history.
         transaction.commit()?;
         Ok(())
     }
@@ -183,8 +185,9 @@ impl<E: EmbeddingEngine> HistoryStore<E> {
         validate_input(input)?;
         let now = Utc::now();
         let content_hash = content_hash(input);
-        let history_limit = self.history_limit()?;
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         if let Some(existing_id) = transaction
             .query_row(
@@ -201,6 +204,23 @@ impl<E: EmbeddingEngine> HistoryStore<E> {
             let clip = load_one(&transaction, &existing_id)?;
             transaction.commit()?;
             return Ok(clip);
+        }
+
+        // No authenticated durable receipt exists in this store. Apply
+        // admission backpressure inside the write transaction instead of
+        // deleting unsynced history. Duplicate captures above remain allowed.
+        let raw_limit: String = transaction.query_row(
+            "SELECT value FROM settings WHERE key = 'history_limit'",
+            [],
+            |row| row.get(0),
+        )?;
+        let limit = i64::try_from(parse_history_limit(&raw_limit)?)?;
+        let unpinned: i64 =
+            transaction.query_row("SELECT count(*) FROM clips WHERE pinned = 0", [], |row| {
+                row.get(0)
+            })?;
+        if unpinned >= limit {
+            bail!("local history limit reached; existing clips preserved");
         }
 
         // Only new captures need title/search materialization and embedding work.
@@ -255,7 +275,6 @@ impl<E: EmbeddingEngine> HistoryStore<E> {
                 ],
             )?;
         }
-        prune(&transaction, history_limit)?;
         let clip = load_one(&transaction, &id.to_string())?;
         transaction.commit()?;
         Ok(clip)
@@ -464,25 +483,6 @@ fn content_hash(input: &ClipInput) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn prune(transaction: &Transaction<'_>, limit: usize) -> Result<()> {
-    validate_history_limit(limit)?;
-    let mut stale = transaction.prepare(
-        "SELECT id FROM clips
-         WHERE pinned = 0
-         ORDER BY last_used_at DESC, id DESC
-         LIMIT -1 OFFSET ?1",
-    )?;
-    let ids = stale
-        .query_map([i64::try_from(limit)?], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stale);
-    for id in ids {
-        transaction.execute("DELETE FROM clips_fts WHERE clip_id = ?1", [&id])?;
-        transaction.execute("DELETE FROM clips WHERE id = ?1", [&id])?;
-    }
-    Ok(())
-}
-
 fn load_one(transaction: &Transaction<'_>, id: &str) -> Result<StoredClip> {
     transaction
         .query_row(
@@ -650,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn configurable_limit_prunes_unpinned_but_preserves_pinned() -> Result<()> {
+    fn configurable_limit_preserves_existing_history_and_backpressures_new_clips() -> Result<()> {
         let mut store = HistoryStore::open_in_memory()?;
         let pinned = store.insert(&ClipInput::Text {
             text: "keep pinned".to_owned(),
@@ -664,8 +664,32 @@ mod tests {
             })?;
         }
         store.set_history_limit(2)?;
-        assert_eq!(store.count()?, 3);
+        assert_eq!(store.count()?, 4);
         assert!(store.list(10)?.iter().any(|clip| clip.id == pinned.id));
+        let before = store.list_previews(10)?;
+        assert!(
+            store
+                .insert(&ClipInput::Text {
+                    text: "new clip over limit".to_owned(),
+                    html: None,
+                })
+                .is_err()
+        );
+        assert_eq!(store.list_previews(10)?, before);
+        assert_eq!(store.count()?, 4);
+        assert_eq!(store.embedding_count()?, 4);
+        // An existing capture updates recency without adding another row.
+        store.insert(&ClipInput::Text {
+            text: "one".to_owned(),
+            html: None,
+        })?;
+        assert_eq!(store.count()?, 4);
+        store.set_history_limit(4)?;
+        store.insert(&ClipInput::Text {
+            text: "new clip after budget increase".to_owned(),
+            html: None,
+        })?;
+        assert_eq!(store.count()?, 5);
         Ok(())
     }
 

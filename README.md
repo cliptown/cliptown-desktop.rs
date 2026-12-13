@@ -13,9 +13,9 @@ counts as an authentication factor, and hosted compilation is not radio proof.
 The first functional slice provides:
 
 - native text, PNG image, and file-list clipboard reads;
-- bounded local history with a user-configurable item count;
+- user-configurable unpinned capture-admission limit (existing clips are preserved);
 - SQLCipher-encrypted SQLite FTS search and SQLite-resident 384-dimensional text vectors;
-- pinned items that survive ordinary retention pruning;
+- pinned and unsynced items protected from automatic count-based deletion;
 - a native GPUI history window; and
 - a headless conformance probe used on Windows, macOS, and Linux CI runners.
 
