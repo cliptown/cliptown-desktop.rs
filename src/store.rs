@@ -215,11 +215,10 @@ impl<E: EmbeddingEngine> HistoryStore<E> {
             |row| row.get(0),
         )?;
         let limit = i64::try_from(parse_history_limit(&raw_limit)?)?;
-        let unpinned: i64 = transaction.query_row(
-            "SELECT count(*) FROM clips WHERE pinned = 0",
-            [],
-            |row| row.get(0),
-        )?;
+        let unpinned: i64 =
+            transaction.query_row("SELECT count(*) FROM clips WHERE pinned = 0", [], |row| {
+                row.get(0)
+            })?;
         if unpinned >= limit {
             bail!("local history limit reached; existing clips preserved");
         }
