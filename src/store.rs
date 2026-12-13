@@ -651,6 +651,7 @@ mod tests {
             Connection::open_in_memory()?,
             None,
             CountingEmbedding(std::cell::Cell::new(0)),
+            None,
         )?;
         let old_input = ClipInput::Text {
             text: "older clip".to_owned(),
